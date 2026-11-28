@@ -32,6 +32,7 @@ DEFAULT_LANGUAGES = [
 batch_logs = []
 is_batch_running = False
 stop_batch_flag = False
+tvshow_feature_cache = {}
 
 def log_msg(msg, msg_type='info'):
     global batch_logs
@@ -97,35 +98,43 @@ def clean_query(name):
         name = name.rsplit('.', 1)[0]
     words = ['extended edition', 'directors cut', "director's cut", 'unrated', 'special edition', 'theatrical cut', 'remastered', '1080p', '720p', '2160p', '4k', '8k', 'bluray', 'web-dl', 'webrip', 'hdtv', 'x264', 'x265', 'hevc', 'remux', 'aac', 'dts', 'ac3']
     for w in words:
-        name = re.sub(rf'(?i)\b{w}\b', ' ', name)
+        name = re.sub(rf'(?i)(?<![a-z0-9]){w}(?![a-z0-9])', ' ', name)
     season, episode, year = "", "", ""
 
-    match_se = re.search(r'(?i)\bs(\d{1,2})\s*[-._ ]?\s*e(\d{1,3})\b', name) or re.search(r'(?i)\b(\d{1,2})x(\d{1,3})\b', name)
+    # Werkt met punten, spaties, streepjes én underscores (bijv. The_100_S01E01)
+    match_se = (
+        re.search(r'(?i)(?<![a-z0-9])s(\d{1,2})\s*[-._ ]?\s*e(\d{1,3})(?![a-z0-9])', name)
+        or re.search(r'(?i)(?<![a-z0-9])(\d{1,2})x(\d{1,3})(?![a-z0-9])', name)
+    )
     if match_se:
         season = int(match_se.group(1))
         episode = int(match_se.group(2))
         name = name[:match_se.start()]
     else:
-        match_s = re.search(r'(?i)\b(?:season|seizoen)\s*(\d{1,2})\b', name) or re.search(r'(?i)^s(\d{1,2})\b', name.strip())
+        match_s = (
+            re.search(r'(?i)(?<![a-z0-9])(?:season|seizoen)\s*(\d{1,2})(?![a-z0-9])', name)
+            or re.search(r'(?i)^s(\d{1,2})(?![a-z0-9])', name.strip())
+        )
         if match_s:
             season = int(match_s.group(1))
             name = name[:match_s.start()]
 
-        match_e = re.search(r'(?i)\b(?:episode|aflevering|ep|e)\s*(\d{1,3})\b', name)
+        match_e = re.search(r'(?i)(?<![a-z0-9])(?:episode|aflevering|ep|e)\s*(\d{1,3})(?![a-z0-9])', name)
         if match_e:
             episode = int(match_e.group(1))
             name = name[:match_e.start()]
 
     paren_years = list(re.finditer(r'\((19\d{2}|20\d{2})\)', name))
-    years = list(re.finditer(r'\b(19\d{2}|20\d{2})\b', name))
-    if paren_years:
+    years = list(re.finditer(r'(?<![a-z0-9])(19\d{2}|20\d{2})(?![a-z0-9])', name))
+    if paren_years and re.sub(r'[-_\[\]\.\(\)\s]', '', name[:paren_years[-1].start()]):
         match_year = paren_years[-1]
         year = match_year.group(1)
         name = name[:match_year.start()]
-    elif years:
+    elif years and re.sub(r'[-_\[\]\.\(\)\s]', '', name[:years[-1].start()]):
         match_year = years[-1]
         year = match_year.group(1)
         name = name[:match_year.start()]
+
     name = re.sub(r'[-_\[\]\.\(\)]', ' ', name)
     return re.sub(r'\s+', ' ', name).strip(), year, season, episode
 
@@ -257,6 +266,89 @@ def extract_release_group(name):
             return grp
     return ""
 
+def resolve_tvshow_feature(title, year=""):
+    """Zoekt via /api/v1/features het exacte parent_feature_id en imdb_id van een serie op (met cache)."""
+    if not API_KEY or not title:
+        return None, None, False
+    cache_key = (title.lower().strip(), str(year).strip())
+    if cache_key in tvshow_feature_cache:
+        fid, imdb_id = tvshow_feature_cache[cache_key]
+        return fid, imdb_id, False
+
+    headers = {"Api-Key": API_KEY, "User-Agent": USER_AGENT, "Accept": "application/json"}
+    params = {"query": title, "type": "tvshow"}
+    if year:
+        params["year"] = year
+
+    try:
+        r = requests.get(f"{API_BASE}/features", headers=headers, params=params, timeout=10)
+        if r.status_code == 429:
+            time.sleep(3)
+            r = requests.get(f"{API_BASE}/features", headers=headers, params=params, timeout=10)
+            if r.status_code == 429:
+                return None, None, True
+
+        items = r.json().get('data', []) if r.status_code == 200 else []
+        if not items and year:
+            r = requests.get(f"{API_BASE}/features", headers=headers, params={"query": title, "type": "tvshow"}, timeout=10)
+            if r.status_code == 429:
+                return None, None, True
+            items = r.json().get('data', []) if r.status_code == 200 else []
+
+        t_norm = re.sub(r'\s+', ' ', re.sub(r'[^a-z0-9]', ' ', title.lower())).strip()
+        best_item = None
+        best_score = -1
+
+        for item in items:
+            a = item.get('attributes') or {}
+            ftype = str(a.get('feature_type') or item.get('type') or '').lower()
+            if ftype and ftype != 'tvshow':
+                continue
+
+            cand_titles = [str(a.get('title') or ''), str(a.get('original_title') or '')]
+            cand_norm = [re.sub(r'\s+', ' ', re.sub(r'[^a-z0-9]', ' ', ct.lower())).strip() for ct in cand_titles if ct]
+            if not cand_norm:
+                continue
+
+            sc = 0
+            if t_norm in cand_norm:
+                sc += 1000
+            elif any(t_norm == re.sub(r'^the\s+', '', cn) or cn == re.sub(r'^the\s+', '', t_norm) for cn in cand_norm):
+                sc += 800
+            elif any(t_norm in cn for cn in cand_norm):
+                sc += 300
+            else:
+                sc += int(max(difflib.SequenceMatcher(None, t_norm, cn).ratio() for cn in cand_norm) * 200)
+
+            if year and str(year) == str(a.get('year', '')):
+                sc += 500
+            sub_cnt = int(a.get('subtitles_count') or 0)
+            sc += min(100, sub_cnt // 10)
+
+            if sc > best_score:
+                best_score = sc
+                best_item = item
+
+        if best_item and best_score >= 300:
+            a = best_item.get('attributes') or {}
+            fid = a.get('feature_id') or best_item.get('id')
+            imdb_id = a.get('imdb_id')
+            try:
+                fid = int(fid) if fid is not None else None
+            except (ValueError, TypeError):
+                fid = None
+            try:
+                imdb_id = int(str(imdb_id).lstrip('t')) if imdb_id else None
+            except (ValueError, TypeError):
+                imdb_id = None
+            tvshow_feature_cache[cache_key] = (fid, imdb_id)
+            return fid, imdb_id, False
+    except Exception:
+        pass
+
+    tvshow_feature_cache[cache_key] = (None, None)
+    return None, None, False
+
 def internal_search(fullpath, lang):
     title, year, season, episode = get_best_search_terms(fullpath)
     abs_path = os.path.abspath(os.path.join(MEDIA_DIR, fullpath))
@@ -332,11 +424,9 @@ def internal_search(fullpath, lang):
                 if not files_list:
                     continue
 
-                # Sluit forced / foreign-parts-only ondertitels uit
                 if a.get('foreign_parts_only') is True:
                     continue
 
-                # Bij hash-search alleen échte hash-matches accepteren
                 if is_hash_search and a.get('moviehash_match') is not True:
                     continue
 
@@ -347,6 +437,7 @@ def internal_search(fullpath, lang):
                 feature = a.get('feature_details') or {}
                 m_name = str(feature.get('movie_name', '')).lower()
                 t_name = str(feature.get('title', '')).lower()
+                p_name = str(feature.get('parent_title', '')).lower()
                 t_lower = title.lower()
                 
                 release_clean = re.sub(r'[^a-z0-9]', ' ', release)
@@ -356,9 +447,9 @@ def internal_search(fullpath, lang):
 
                 m_name_clean = re.sub(r'[^a-z0-9]', ' ', m_name)
                 t_name_clean = re.sub(r'[^a-z0-9]', ' ', t_name)
+                p_name_clean = re.sub(r'[^a-z0-9]', ' ', p_name)
                 t_clean = re.sub(r'[^a-z0-9]', ' ', t_lower)
 
-                # Strikte seizoen- en afleveringscontrole voor series
                 if season != "" and episode != "" and not is_hash_search:
                     f_season = feature.get('season_number')
                     f_ep = feature.get('episode_number')
@@ -377,19 +468,20 @@ def internal_search(fullpath, lang):
                     match_release = bool(re.search(pattern_ordered, combined_sub_clean))
                     match_mname = all(re.search(rf'\b{re.escape(w)}\b', m_name_clean) for w in target_words) if m_name_clean else False
                     match_tname = all(re.search(rf'\b{re.escape(w)}\b', t_name_clean) for w in target_words) if t_name_clean else False
-                    if not (match_release or match_mname or match_tname): continue
+                    match_pname = all(re.search(rf'\b{re.escape(w)}\b', p_name_clean) for w in target_words) if p_name_clean else False
+                    if not (match_release or match_mname or match_tname or match_pname): continue
 
                 score = 0.0
 
                 if a.get('moviehash_match') is True:
                     score += 1000000000
 
-                if t_lower == m_name or t_lower == t_name:
+                if t_lower == m_name or t_lower == t_name or t_lower == p_name:
                     score += 100000000
-                elif m_name and (t_clean in m_name_clean or m_name_clean in t_clean):
+                elif (m_name and (t_clean in m_name_clean or m_name_clean in t_clean)) or (p_name and (t_clean in p_name_clean or p_name_clean in t_clean)):
                     score += 50000000
 
-                if year:
+                if year and season == "":
                     if str(year) == str(feature.get('year', '')):
                         score += 10000000
                     elif re.search(rf'\b{year}\b', combined_sub_clean):
@@ -400,7 +492,6 @@ def internal_search(fullpath, lang):
                 elif video_clean and (video_clean == release_clean or video_clean == sub_fname_clean):
                     score += 40000000
 
-                # FPS-match (voorkomt 23.976 vs 25 fps drift)
                 try:
                     sub_fps = float(a.get('fps') or 0)
                 except (ValueError, TypeError):
@@ -412,7 +503,6 @@ def internal_search(fullpath, lang):
                     elif diff_fps > 0.5:
                         score -= 3000000
 
-                # Strafpunten voor AI/machine-vertalingen en (licht) voor slechthorenden (HI)
                 if a.get('machine_translated') is True or a.get('ai_translated') is True:
                     score -= 1500000
                 if a.get('hearing_impaired') is True:
@@ -479,33 +569,60 @@ def internal_search(fullpath, lang):
 
     try:
         subs, search_term_display = [], ""
+        is_tv = (season != "" and episode != "")
+
+        # 1. Exacte file-hash match
         if file_hash:
             search_term_display = f"Hash: {file_hash}"
             subs, is_limited = fetch_and_filter({"moviehash": file_hash, "moviehash_match": "only", "languages": lang}, check_strict=False, is_hash_search=True)
             if is_limited: return True, search_term_display, [], "API limiet bereikt"
-            
+
+        # 2. Voor series: eerst exacte serie-ID opzoeken (lost o.a. 'The 100', '24', '1899' op)
+        if not subs and is_tv:
+            fid, imdb_id, is_limited = resolve_tvshow_feature(title, year)
+            if is_limited: return True, f"Serie: '{title}'", [], "API limiet bereikt"
+
+            if fid:
+                search_term_display = f"Serie: '{title}' (ID: {fid}) | S{int(season):02d}E{int(episode):02d}"
+                subs, is_limited = fetch_and_filter({
+                    "parent_feature_id": fid,
+                    "season_number": season,
+                    "episode_number": episode,
+                    "languages": lang
+                }, check_strict=False)
+                if is_limited: return True, search_term_display, [], "API limiet bereikt"
+
+            if not subs and imdb_id:
+                search_term_display = f"Serie: '{title}' (IMDb: tt{imdb_id}) | S{int(season):02d}E{int(episode):02d}"
+                subs, is_limited = fetch_and_filter({
+                    "parent_imdb_id": imdb_id,
+                    "season_number": season,
+                    "episode_number": episode,
+                    "languages": lang
+                }, check_strict=False)
+                if is_limited: return True, search_term_display, [], "API limiet bereikt"
+
+        # 3. Tekstzoekopdracht (zonder year voor series, mét year voor films)
         if not subs:
-            search_term_display = f"Titel: '{title}' | Jaar: '{year}'"
-            p3 = {"query": title, "languages": lang}
-            if year: p3["year"] = year
-            if season != "": p3["season_number"] = season
-            if episode != "": p3["episode_number"] = episode
+            if is_tv:
+                search_term_display = f"Serie: '{title}' | S{int(season):02d}E{int(episode):02d}"
+                p3 = {"query": title, "languages": lang, "type": "episode", "season_number": season, "episode_number": episode}
+            else:
+                search_term_display = f"Titel: '{title}' | Jaar: '{year}'"
+                p3 = {"query": title, "languages": lang}
+                if year: p3["year"] = year
             subs, is_limited = fetch_and_filter(p3, check_strict=True)
             if is_limited: return True, search_term_display, [], "API limiet bereikt"
             
-        if not subs and year:
+        if not subs and year and not is_tv:
             search_term_display = f"Titel: '{title} {year}'"
             p3b = {"query": f"{title} {year}", "languages": lang}
-            if season != "": p3b["season_number"] = season
-            if episode != "": p3b["episode_number"] = episode
             subs, is_limited = fetch_and_filter(p3b, check_strict=True)
             if is_limited: return True, search_term_display, [], "API limiet bereikt"
             
-        if not subs and year:
+        if not subs and year and not is_tv:
             search_term_display = f"Titel: '{title}' (Zonder Jaar)"
             p4 = {"query": title, "languages": lang}
-            if season != "": p4["season_number"] = season
-            if episode != "": p4["episode_number"] = episode
             subs, is_limited = fetch_and_filter(p4, check_strict=True)
             if is_limited: return True, search_term_display, [], "API limiet bereikt"
             
@@ -540,7 +657,6 @@ def internal_download(file_id, video_path, lang):
             abs_video_path = os.path.join(MEDIA_DIR, video_path)
             srt_path = f"{os.path.splitext(abs_video_path)[0]}.{lang}.srt"
 
-            # Converteer naar schone UTF-8 zodat ffsubsync & Plex geen problemen hebben met CP1252/Latin-1
             raw_bytes = srt_data.content
             decoded_text = None
             for enc in ('utf-8-sig', 'utf-8', 'cp1252', 'iso-8859-1'):
@@ -556,7 +672,6 @@ def internal_download(file_id, video_path, lang):
                 with open(srt_path, 'wb') as f:
                     f.write(raw_bytes)
 
-            # Synchroniseer via tijdelijk bestand met framerate-schaal (--gss) en 180s marge op echt audiospoor
             tmp_srt = f"{srt_path}.sync.tmp.srt"
             synced = False
             sync_info = ""
