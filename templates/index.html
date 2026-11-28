@@ -3,7 +3,7 @@
 <head>
     <title>Subtitel downloader</title>
     <meta charset="UTF-8">
-    <link rel="icon" href="https://raw.githubusercontent.com/PandaBoyNL/subtitel-downloader/main/icon.jpg" type="image/jpeg">
+    <link rel="icon" href="https://raw.githubusercontent.com/Panda-Creator/subtitel-downloader/main/icon.jpg" type="image/jpeg">
     <style>
         body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: #2c2f33; color: white; padding: 20px; }
         .container { max-width: 900px; margin: 0 auto; background: #23272a; padding: 25px; border-radius: 12px; box-shadow: 0 4px 15px rgba(0,0,0,0.5); }
@@ -17,7 +17,7 @@
         .item:hover { background: #3a3e44; border-radius: 4px;}
         .folder { color: #f1c40f; font-weight: bold; }
         .file { color: #3498db; }
-        .item span { cursor: pointer; margin-left: 10px; flex-grow: 1; }
+        .item span { cursor: pointer; margin-left: 10px; flex-grow: 1; word-break: break-word; }
         button, select { padding: 12px; background: #7289da; color: white; border: none; border-radius: 6px; cursor: pointer; margin-right: 8px; font-weight: bold; transition: background 0.2s;}
         button:hover { background: #5b6eae; }
         select { background: #2f3136; border: 1px solid #7289da; }
@@ -77,20 +77,35 @@
         const userLang = navigator.language.startsWith('nl') ? 'nl' : 'en';
         let currentVideoPath = "";
         let logInterval = null;
+        let lastLogSignature = "";
+
+        function escapeHtml(str) {
+            return String(str ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
 
         async function loadLanguages() {
-            const res = await fetch('/api/languages');
-            const data = await res.json();
-            const select = document.getElementById('langSelect');
-            if(data.data) {
-                data.data.sort((a,b) => a.language_name.localeCompare(b.language_name));
-                data.data.forEach(l => {
-                    const opt = document.createElement('option');
-                    opt.value = l.language_code;
-                    opt.text = `${l.language_name} (${l.language_code})`;
-                    if(l.language_code === userLang) opt.selected = true;
-                    select.appendChild(opt);
-                });
+            try {
+                const res = await fetch('/api/languages');
+                const data = await res.json();
+                const select = document.getElementById('langSelect');
+                select.innerHTML = '';
+                if (data.data) {
+                    data.data.sort((a, b) => a.language_name.localeCompare(b.language_name));
+                    data.data.forEach(l => {
+                        const opt = document.createElement('option');
+                        opt.value = l.language_code;
+                        opt.text = `${l.language_name} (${l.language_code})`;
+                        if (l.language_code === userLang) opt.selected = true;
+                        select.appendChild(opt);
+                    });
+                }
+            } catch (e) {
+                console.error("Fout bij laden talen:", e);
             }
         }
         
@@ -100,36 +115,66 @@
                 const data = await res.json();
                 const statusDiv = document.getElementById('api-status');
                 if (data.logged_in) {
-                    statusDiv.innerHTML = `${data.account_type} | ⬇ ${data.remaining_downloads} resterend`;
+                    statusDiv.textContent = `${data.account_type} | ⬇ ${data.remaining_downloads} resterend`;
                     statusDiv.style.color = data.remaining_downloads > 0 ? '#2ecc71' : '#e74c3c';
                 } else {
-                    statusDiv.innerHTML = `⚠️ Niet ingelogd op OpenSubtitles`;
+                    statusDiv.textContent = `⚠️ Niet ingelogd op OpenSubtitles`;
                     statusDiv.style.color = '#e74c3c';
                 }
-            } catch(e) {
+            } catch (e) {
                 document.getElementById('api-status').innerText = "⚠️ Kan status niet laden";
             }
         }
         
         async function loadDir(path) {
             document.getElementById('results').innerHTML = '';
-            const res = await fetch(`/api/browse?path=${encodeURIComponent(path)}`);
-            const data = await res.json();
-            const browser = document.getElementById('browser');
-            document.getElementById('lbl-current-dir').innerText = `📂 Huidige map: ${data.current_path || '/'}`;
-            browser.innerHTML = '';
-            
-            if (data.current_path !== "") {
-                const parent = data.current_path.substring(0, data.current_path.lastIndexOf('/'));
-                browser.innerHTML += `<div class="item folder" onclick="loadDir('${parent}')">⬆️ .. (Omhoog)</div>`;
-            }
-            data.items.forEach(item => {
-                if (item.is_dir) {
-                    browser.innerHTML += `<div class="item folder"><input type="checkbox" class="file-checkbox" value="${item.path}"><span onclick="loadDir('${item.path}')">📁 ${item.name}</span></div>`;
-                } else {
-                    browser.innerHTML += `<div class="item file"><input type="checkbox" class="file-checkbox" value="${item.path}"><span onclick="searchSub('${item.name}', '${item.path}')">🎬 ${item.name}</span></div>`;
+            try {
+                const res = await fetch(`/api/browse?path=${encodeURIComponent(path)}`);
+                const data = await res.json();
+                const browser = document.getElementById('browser');
+                const currentPath = data.current_path || '';
+                document.getElementById('lbl-current-dir').innerText = `📂 Huidige map: ${currentPath || '/'}`;
+                browser.innerHTML = '';
+                
+                if (currentPath !== "") {
+                    const normalized = currentPath.replace(/\\/g, '/');
+                    const lastSlash = normalized.lastIndexOf('/');
+                    const parent = lastSlash !== -1 ? normalized.substring(0, lastSlash) : '';
+
+                    const upRow = document.createElement('div');
+                    upRow.className = 'item folder';
+                    upRow.style.cursor = 'pointer';
+                    upRow.textContent = '⬆️ .. (Omhoog)';
+                    upRow.addEventListener('click', () => loadDir(parent));
+                    browser.appendChild(upRow);
                 }
-            });
+
+                (data.items || []).forEach(item => {
+                    const row = document.createElement('div');
+                    row.className = item.is_dir ? 'item folder' : 'item file';
+
+                    const cb = document.createElement('input');
+                    cb.type = 'checkbox';
+                    cb.className = 'file-checkbox';
+                    cb.value = item.path;
+
+                    const label = document.createElement('span');
+                    label.textContent = item.is_dir ? `📁 ${item.name}` : `🎬 ${item.name}`;
+                    label.addEventListener('click', () => {
+                        if (item.is_dir) {
+                            loadDir(item.path);
+                        } else {
+                            searchSub(item.name, item.path);
+                        }
+                    });
+
+                    row.appendChild(cb);
+                    row.appendChild(label);
+                    browser.appendChild(row);
+                });
+            } catch (e) {
+                document.getElementById('browser').innerHTML = `<p class="error-msg">⚠️ Kon map niet laden.</p>`;
+            }
         }
         
         function selectAll() { document.querySelectorAll('.file-checkbox').forEach(cb => cb.checked = true); }
@@ -137,6 +182,7 @@
         
         function startLogPolling() {
             if (logInterval) clearInterval(logInterval);
+            lastLogSignature = "";
             document.getElementById('batch-logs').style.display = 'block';
             logInterval = setInterval(fetchLogs, 2000);
             fetchLogs(); 
@@ -159,29 +205,31 @@
                 }
                 
                 if (data.logs && data.logs.length > 0) {
-                    let html = '';
-                    data.logs.forEach(l => {
-                        let color = '#ccc';
-                        if(l.type === 'success') color = '#2ecc71';
-                        if(l.type === 'error') color = '#e74c3c';
-                        if(l.type === 'warn') color = '#f1c40f';
-                        html += `<div style="color: ${color}">[${l.time}] ${l.msg}</div>`;
-                    });
-                    
-                    if (logBox.innerHTML !== html) {
-                        // Controleer of de scrolbalk (bijna) helemaal onderaan staat voordat we de html updaten
+                    const lastEntry = data.logs[data.logs.length - 1];
+                    const signature = `${data.logs.length}|${lastEntry.time}|${lastEntry.msg}`;
+
+                    if (signature !== lastLogSignature) {
                         const isAtBottom = logBox.scrollHeight - logBox.scrollTop <= logBox.clientHeight + 50;
 
-                        logBox.innerHTML = html;
+                        let html = '';
+                        data.logs.forEach(l => {
+                            let color = '#ccc';
+                            if (l.type === 'success') color = '#2ecc71';
+                            if (l.type === 'error') color = '#e74c3c';
+                            if (l.type === 'warn') color = '#f1c40f';
+                            html += `<div style="color: ${color}">[${escapeHtml(l.time)}] ${escapeHtml(l.msg)}</div>`;
+                        });
 
-                        // Scroll alleen terug naar beneden als we vóór de update ook al onderaan stonden
+                        logBox.innerHTML = html;
+                        lastLogSignature = signature;
+
                         if (isAtBottom) {
                             logBox.scrollTop = logBox.scrollHeight;
                         }
                     }
                 }
                 
-                if (!data.running && data.logs.length > 0 && (data.logs[data.logs.length-1].msg.includes("afgerond") || data.logs[data.logs.length-1].msg.includes("definitief gestopt"))) {
+                if (!data.running && data.logs && data.logs.length > 0 && (data.logs[data.logs.length - 1].msg.includes("afgerond") || data.logs[data.logs.length - 1].msg.includes("definitief gestopt"))) {
                     clearInterval(logInterval);
                     loadApiStatus();
                 }
@@ -190,7 +238,7 @@
         
         async function startBatch() {
             const checkboxes = document.querySelectorAll('.file-checkbox:checked');
-            if(checkboxes.length === 0) { alert("⚠️ Selecteer eerst mappen of bestanden!"); return; }
+            if (checkboxes.length === 0) { alert("⚠️ Selecteer eerst mappen of bestanden!"); return; }
             
             const lang = document.getElementById('langSelect').value;
             let paths = [];
@@ -210,7 +258,7 @@
                     </div>`;
                     startLogPolling();
                 } else { alert("Fout bij starten: " + data.error); }
-            } catch(e) { alert("Systeemfout bij starten: " + e); }
+            } catch (e) { alert("Systeemfout bij starten: " + e); }
             
             deselectAll();
         }
@@ -221,50 +269,65 @@
             btn.innerText = "⏳ Bezig met stoppen...";
             try {
                 await fetch('/api/batch_stop', { method: 'POST' });
-            } catch(e) { alert("Fout bij stoppen: " + e); }
+            } catch (e) { alert("Fout bij stoppen: " + e); }
         }
         
         async function searchSub(filename, fullpath) {
             currentVideoPath = fullpath;
             const lang = document.getElementById('langSelect').value;
             document.getElementById('results').innerHTML = `<i>🔍 Zoeken...</i>`;
-            const res = await fetch('/api/search', {
-                method: 'POST', headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({filename: filename, fullpath: fullpath, language: lang})
-            });
-            const data = await res.json();
-            
-            if (data.rate_limited) {
-                document.getElementById('results').innerHTML = `<p class="error-msg">❌ API Limiet bereikt op alle keys!</p>`;
-                return;
-            }
-            
-            let html = `<h3>Resultaten:</h3><div class="search-info">🔎 <strong>${data.search_term}</strong></div>`;
-            if (data.success && data.data && data.data.length > 0) {
-                data.data.forEach(sub => {
-                    const fileId = sub.attributes.files[0].file_id;
-                    html += `<div class="result-item"><strong>📄 ${sub.attributes.release}</strong><br>
-                        ⬇️ ${sub.attributes.download_count} | ⭐️ ${sub.attributes.ratings}<br>
-                        <button style="margin-top:10px;" onclick="downloadSub(${fileId})">⬇️ Download & Sync</button></div>`;
+            try {
+                const res = await fetch('/api/search', {
+                    method: 'POST', headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({filename: filename, fullpath: fullpath, language: lang})
                 });
-            } else { html += `<p class="error-msg">❌ Geen ondertitels gevonden.</p>`; }
-            document.getElementById('results').innerHTML = html;
+                const data = await res.json();
+                
+                if (data.rate_limited) {
+                    document.getElementById('results').innerHTML = `<p class="error-msg">❌ API Limiet bereikt op alle keys!</p>`;
+                    return;
+                }
+                
+                let html = `<h3>Resultaten:</h3><div class="search-info">🔎 <strong>${escapeHtml(data.search_term)}</strong></div>`;
+                if (data.success && data.data && data.data.length > 0) {
+                    data.data.forEach(sub => {
+                        const a = sub.attributes || {};
+                        const fileId = a.files && a.files[0] ? Number(a.files[0].file_id) : 0;
+                        const fpsInfo = a.fps ? ` | 🎞️ ${escapeHtml(a.fps)} fps` : '';
+                        const hashBadge = a.moviehash_match ? ` <span style="color:#2ecc71;">(🎯 Hash-match)</span>` : '';
+                        html += `<div class="result-item"><strong>📄 ${escapeHtml(a.release || 'Onbekende release')}</strong>${hashBadge}<br>
+                            ⬇️ ${escapeHtml(a.download_count || 0)} | ⭐️ ${escapeHtml(a.ratings || 0)}${fpsInfo}<br>
+                            <button style="margin-top:10px;" onclick="downloadSub(${fileId})">⬇️ Download & Sync</button></div>`;
+                    });
+                } else {
+                    html += `<p class="error-msg">❌ Geen ondertitels gevonden.</p>`;
+                }
+                document.getElementById('results').innerHTML = html;
+            } catch (e) {
+                document.getElementById('results').innerHTML = `<p class="error-msg">❌ Zoekfout: ${escapeHtml(e.message || e)}</p>`;
+            }
         }
 
         async function downloadSub(fileId) {
             const lang = document.getElementById('langSelect').value;
-            document.getElementById('results').innerHTML = `<p class="loading-msg">⏳ Bestand downloaden...</p>`;
-            const res = await fetch('/api/download', {
-                method: 'POST', headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({file_id: fileId, video_path: currentVideoPath, language: lang})
-            });
-            const data = await res.json();
-            if (data.rate_limited) { document.getElementById('results').innerHTML = `<p class="error-msg">❌ Download limiet bereikt op alle keys!</p>`; }
-            else if (data.success) { 
-                document.getElementById('results').innerHTML = `<p class="success-msg">${data.message}</p>`; 
-                loadApiStatus();
-            } 
-            else { document.getElementById('results').innerHTML = `<p class="error-msg">❌ Fout: ${data.error}</p>`; }
+            document.getElementById('results').innerHTML = `<p class="loading-msg">⏳ Bestand downloaden & synchroniseren...</p>`;
+            try {
+                const res = await fetch('/api/download', {
+                    method: 'POST', headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({file_id: fileId, video_path: currentVideoPath, language: lang})
+                });
+                const data = await res.json();
+                if (data.rate_limited) {
+                    document.getElementById('results').innerHTML = `<p class="error-msg">❌ Download limiet bereikt op alle keys!</p>`;
+                } else if (data.success) {
+                    document.getElementById('results').innerHTML = `<p class="success-msg">${escapeHtml(data.message)}</p>`;
+                    loadApiStatus();
+                } else {
+                    document.getElementById('results').innerHTML = `<p class="error-msg">❌ Fout: ${escapeHtml(data.error)}</p>`;
+                }
+            } catch (e) {
+                document.getElementById('results').innerHTML = `<p class="error-msg">❌ Downloadfout: ${escapeHtml(e.message || e)}</p>`;
+            }
         }
         
         window.onload = async () => {
@@ -279,10 +342,10 @@
                 
                 if (data.running) {
                     startLogPolling(); 
-                } else if (data.logs.length > 0) {
+                } else if (data.logs && data.logs.length > 0) {
                     fetch('/api/clear_logs', { method: 'POST' });
                 }
-            } catch(e) {}
+            } catch (e) {}
         };
     </script>
 </body>
