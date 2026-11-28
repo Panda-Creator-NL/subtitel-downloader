@@ -14,6 +14,21 @@ DISCORD_WEBHOOK = os.environ.get('DISCORD_WEBHOOK', '')
 API_BASE = "https://api.opensubtitles.com/api/v1"
 USER_AGENT = "UnraidSubDownloader v1.0"
 
+DEFAULT_LANGUAGES = [
+    {"language_code": "nl", "language_name": "Dutch (Nederlands)"},
+    {"language_code": "en", "language_name": "English (Engels)"},
+    {"language_code": "de", "language_name": "German (Duits)"},
+    {"language_code": "fr", "language_name": "French (Frans)"},
+    {"language_code": "es", "language_name": "Spanish (Spaans)"},
+    {"language_code": "it", "language_name": "Italian (Italiaans)"},
+    {"language_code": "pt-pt", "language_name": "Portuguese (Portugees)"},
+    {"language_code": "pl", "language_name": "Polish (Pools)"},
+    {"language_code": "tr", "language_name": "Turkish (Turks)"},
+    {"language_code": "sv", "language_name": "Swedish (Zweeds)"},
+    {"language_code": "da", "language_name": "Danish (Deens)"},
+    {"language_code": "no", "language_name": "Norwegian (Noors)"}
+]
+
 batch_logs = []
 is_batch_running = False
 stop_batch_flag = False
@@ -51,6 +66,32 @@ def hashFile(name):
         return "%016x" % hash
     except: return None
 
+def get_video_fps(video_path):
+    """Leest de framerate van het videobestand uit via ffprobe voor nauwkeurige FPS-matching."""
+    try:
+        cmd = [
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=avg_frame_rate,r_frame_rate",
+            "-of", "csv=p=0", video_path
+        ]
+        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+        line = result.stdout.strip().splitlines()[0] if result.stdout.strip() else ""
+        for rate in line.split(','):
+            rate = rate.strip()
+            if '/' in rate:
+                num, den = rate.split('/', 1)
+                if float(den) > 0:
+                    fps = float(num) / float(den)
+                    if 15.0 <= fps <= 120.0:
+                        return round(fps, 3)
+            elif rate:
+                fps = float(rate)
+                if 15.0 <= fps <= 120.0:
+                    return round(fps, 3)
+    except Exception:
+        pass
+    return None
+
 def clean_query(name):
     if '.' in name and name.rsplit('.', 1)[-1].lower() in ['mkv', 'mp4', 'avi', 'srt']:
         name = name.rsplit('.', 1)[0]
@@ -59,20 +100,17 @@ def clean_query(name):
         name = re.sub(rf'(?i)\b{w}\b', ' ', name)
     season, episode, year = "", "", ""
 
-    # 1. Standaard S01E01 of 1x01 formaat
     match_se = re.search(r'(?i)\bs(\d{1,2})\s*[-._ ]?\s*e(\d{1,3})\b', name) or re.search(r'(?i)\b(\d{1,2})x(\d{1,3})\b', name)
     if match_se:
         season = int(match_se.group(1))
         episode = int(match_se.group(2))
         name = name[:match_se.start()]
     else:
-        # 2. Losse seizoensaanduiding (bijv. 'Season 1', 'Seizoen 02', 'S01')
         match_s = re.search(r'(?i)\b(?:season|seizoen)\s*(\d{1,2})\b', name) or re.search(r'(?i)^s(\d{1,2})\b', name.strip())
         if match_s:
             season = int(match_s.group(1))
             name = name[:match_s.start()]
 
-        # 3. Losse afleveringsaanduiding (bijv. 'Episode 1', 'Aflevering 02', 'Ep 3', 'E04')
         match_e = re.search(r'(?i)\b(?:episode|aflevering|ep|e)\s*(\d{1,3})\b', name)
         if match_e:
             episode = int(match_e.group(1))
@@ -103,7 +141,6 @@ def get_best_search_terms(fullpath):
     season = f_season if f_season != "" else d_season
     episode = f_ep if f_ep != "" else d_ep
 
-    # Als seizoen wel uit de map bekend is, maar aflevering nog niet: check of bestandsnaam begint met afleveringsnummer (bijv. '01 - Pilot.mkv')
     if season != "" and episode == "":
         lead_ep = re.match(r'^\s*(\d{1,3})(?:\s*[-._ ]|\b)', os.path.splitext(filename)[0])
         if lead_ep and int(lead_ep.group(1)) < 200:
@@ -124,15 +161,10 @@ def get_best_search_terms(fullpath):
     return title, year, season, episode
 
 def get_file_sort_key(rel_path):
-    """
-    Bepaalt de sorteervolgorde voor bestanden zodat series altijd netjes per
-    Serie -> Seizoen (1, 2, 3...) -> Aflevering (1, 2, 3...) worden afgewerkt.
-    """
     norm_path = rel_path.replace('\\', '/')
     parts = [p for p in norm_path.split('/') if p]
     _, _, season, episode = get_best_search_terms(norm_path)
 
-    # Bepaal de hoofdmap van de serie of film (negeer de 'Season X' / 'Seizoen X' submap zodat alle seizoenen van 1 serie bij elkaar blijven)
     dir_parts = parts[:-1]
     if dir_parts and re.search(r'(?i)^(?:season|seizoen|s)\s*\d+\b', dir_parts[-1].strip()):
         group_folder = '/'.join(dir_parts[:-1])
@@ -229,8 +261,8 @@ def internal_search(fullpath, lang):
     title, year, season, episode = get_best_search_terms(fullpath)
     abs_path = os.path.abspath(os.path.join(MEDIA_DIR, fullpath))
     file_hash = hashFile(abs_path) if os.path.exists(abs_path) else None
+    video_fps = get_video_fps(abs_path) if os.path.exists(abs_path) else None
 
-    # Haal bestandsnaam en mapnaam op voor release-vergelijking
     norm_path = fullpath.replace('\\', '/')
     path_parts = [p for p in norm_path.split('/') if p]
     raw_filename = path_parts[-1] if path_parts else ""
@@ -244,7 +276,6 @@ def internal_search(fullpath, lang):
     local_tokens = set(combined_local_clean.split())
     local_group = extract_release_group(video_stem) or extract_release_group(folder_stem)
 
-    # Categorieën voor technische & editie-matching
     editions = [
         ('extended', ['extended']),
         ('directors_cut', ['directors cut', 'director s cut', 'dc']),
@@ -284,6 +315,8 @@ def internal_search(fullpath, lang):
     def fetch_and_filter(prms, check_strict=True, is_hash_search=False):
         if not API_KEY: return [], False
         valid = []
+        prms = dict(prms)
+        prms["foreign_parts_only"] = "exclude"
         headers = {"Api-Key": API_KEY, "User-Agent": USER_AGENT, "Accept": "application/json"}
         try:
             r = requests.get(f"{API_BASE}/subtitles", headers=headers, params=prms, timeout=10)
@@ -295,15 +328,25 @@ def internal_search(fullpath, lang):
             raw_subs = r.json().get('data', []) if r.status_code == 200 else []
             for sub in raw_subs:
                 a = sub.get('attributes', {})
-                release = str(a.get('release', '')).lower()
                 files_list = a.get('files') or []
-                sub_fname = str(files_list[0].get('file_name', '')).lower() if files_list else ''
+                if not files_list:
+                    continue
+
+                # Sluit forced / foreign-parts-only ondertitels uit
+                if a.get('foreign_parts_only') is True:
+                    continue
+
+                # Bij hash-search alleen échte hash-matches accepteren
+                if is_hash_search and a.get('moviehash_match') is not True:
+                    continue
+
+                release = str(a.get('release', '')).lower()
+                sub_fname = str(files_list[0].get('file_name', '')).lower()
                 sub_fname_stem = os.path.splitext(sub_fname)[0]
 
                 feature = a.get('feature_details') or {}
                 m_name = str(feature.get('movie_name', '')).lower()
                 t_name = str(feature.get('title', '')).lower()
-                
                 t_lower = title.lower()
                 
                 release_clean = re.sub(r'[^a-z0-9]', ' ', release)
@@ -314,7 +357,19 @@ def internal_search(fullpath, lang):
                 m_name_clean = re.sub(r'[^a-z0-9]', ' ', m_name)
                 t_name_clean = re.sub(r'[^a-z0-9]', ' ', t_name)
                 t_clean = re.sub(r'[^a-z0-9]', ' ', t_lower)
-                
+
+                # Strikte seizoen- en afleveringscontrole voor series
+                if season != "" and episode != "" and not is_hash_search:
+                    f_season = feature.get('season_number')
+                    f_ep = feature.get('episode_number')
+                    if f_season is not None and f_ep is not None:
+                        if int(f_season) != int(season) or int(f_ep) != int(episode):
+                            continue
+                    else:
+                        m_sub_se = re.search(r'(?i)\bs(\d{1,2})\s*[-._ ]?\s*e(\d{1,3})\b', combined_sub_clean) or re.search(r'(?i)\b(\d{1,2})x(\d{1,3})\b', combined_sub_clean)
+                        if m_sub_se and (int(m_sub_se.group(1)) != int(season) or int(m_sub_se.group(2)) != int(episode)):
+                            continue
+
                 if check_strict:
                     target_words = [w for w in t_clean.split() if w not in ['the', 'and', 'a', 'an', 'of', 'in', 'on', 'de', 'het', 'een'] and len(w) > 0]
                     if not target_words: target_words = [w for w in t_clean.split() if len(w) > 0]
@@ -326,11 +381,9 @@ def internal_search(fullpath, lang):
 
                 score = 0.0
 
-                # 1. Hash match (hoogste prioriteit: exact hetzelfde videobestand)
-                if is_hash_search or a.get('moviehash_match') is True:
+                if a.get('moviehash_match') is True:
                     score += 1000000000
 
-                # 2. Titel & Jaar match (basisvalidatie dat het de juiste film/serie betreft)
                 if t_lower == m_name or t_lower == t_name:
                     score += 100000000
                 elif m_name and (t_clean in m_name_clean or m_name_clean in t_clean):
@@ -342,23 +395,37 @@ def internal_search(fullpath, lang):
                     elif re.search(rf'\b{year}\b', combined_sub_clean):
                         score += 5000000
 
-                # 3. Exacte bestandsnaam/release match
                 if video_stem and (video_stem == release or video_stem == sub_fname_stem):
                     score += 50000000
                 elif video_clean and (video_clean == release_clean or video_clean == sub_fname_clean):
                     score += 40000000
 
-                # 4. Speciale edities (Extended, Director's Cut, Unrated, etc.)
+                # FPS-match (voorkomt 23.976 vs 25 fps drift)
+                try:
+                    sub_fps = float(a.get('fps') or 0)
+                except (ValueError, TypeError):
+                    sub_fps = 0.0
+                if video_fps and sub_fps > 0:
+                    diff_fps = abs(video_fps - sub_fps)
+                    if diff_fps < 0.1:
+                        score += 4000000
+                    elif diff_fps > 0.5:
+                        score -= 3000000
+
+                # Strafpunten voor AI/machine-vertalingen en (licht) voor slechthorenden (HI)
+                if a.get('machine_translated') is True or a.get('ai_translated') is True:
+                    score -= 1500000
+                if a.get('hearing_impaired') is True:
+                    score -= 200000
+
                 for _, kw_list in editions:
                     local_has = has_any(combined_local_clean, local_tokens, kw_list)
                     sub_has = has_any(combined_sub_clean, sub_tokens, kw_list)
                     if local_has and sub_has:
                         score += 5000000
                     elif local_has != sub_has:
-                        # Strafpunten als de ene Extended/Director's Cut is en de andere niet
                         score -= 5000000
 
-                # 5. Releasegroep match (bijv. -RARBG, -NTb, -FLUX, -SPARKS)
                 sub_group = extract_release_group(release) or extract_release_group(sub_fname_stem)
                 if local_group:
                     if sub_group and local_group == sub_group:
@@ -366,7 +433,6 @@ def internal_search(fullpath, lang):
                     elif local_group in sub_tokens:
                         score += 2500000
 
-                # 6. Bron / Rip-type match (BluRay, WEB-DL, WEBRip, HDTV, Remux)
                 local_matched_sources = {s_name for s_name, kw_list in sources if has_any(combined_local_clean, local_tokens, kw_list)}
                 sub_matched_sources = {s_name for s_name, kw_list in sources if has_any(combined_sub_clean, sub_tokens, kw_list)}
                 if local_matched_sources and sub_matched_sources:
@@ -376,25 +442,20 @@ def internal_search(fullpath, lang):
                          ('webdl' in sub_matched_sources or 'webrip' in sub_matched_sources or 'web' in sub_matched_sources):
                         score += 1000000
                     else:
-                        # Bron wijkt af (bijv. BluRay video vs HDTV/WEB sub)
                         score -= 1000000
 
-                # 7. Streamingdienst match (AMZN, NF, DSNP, etc.)
                 for srv in services:
                     if srv in local_tokens and srv in sub_tokens:
                         score += 500000
 
-                # 8. Resolutie match (2160p, 1080p, 720p)
                 for res in resolutions:
                     if res in local_tokens and res in sub_tokens:
                         score += 300000
 
-                # 9. Codec match (x264, x265/HEVC)
                 for _, kw_list in codecs:
                     if has_any(combined_local_clean, local_tokens, kw_list) and has_any(combined_sub_clean, sub_tokens, kw_list):
                         score += 200000
 
-                # 10. Woord-overlap & String-gelijkenis tussen videobestand en release
                 if local_tokens and sub_tokens:
                     common_tokens = local_tokens & sub_tokens
                     score += len(common_tokens) * 25000
@@ -403,7 +464,6 @@ def internal_search(fullpath, lang):
                     seq_ratio = difflib.SequenceMatcher(None, video_clean, release_clean).ratio()
                     score += int(seq_ratio * 500000)
 
-                # 11. Minimale tie-breaker op basis van rating & downloads (max +0.99 punt totaal)
                 dl_count = int(a.get('download_count') or 0)
                 rating = float(a.get('ratings') or 0)
                 tie_breaker = min(0.99, (rating * 0.05) + (min(dl_count, 100000) / 1000000.0))
@@ -421,7 +481,7 @@ def internal_search(fullpath, lang):
         subs, search_term_display = [], ""
         if file_hash:
             search_term_display = f"Hash: {file_hash}"
-            subs, is_limited = fetch_and_filter({"moviehash": file_hash, "languages": lang}, check_strict=False, is_hash_search=True)
+            subs, is_limited = fetch_and_filter({"moviehash": file_hash, "moviehash_match": "only", "languages": lang}, check_strict=False, is_hash_search=True)
             if is_limited: return True, search_term_display, [], "API limiet bereikt"
             
         if not subs:
@@ -479,12 +539,76 @@ def internal_download(file_id, video_path, lang):
             
             abs_video_path = os.path.join(MEDIA_DIR, video_path)
             srt_path = f"{os.path.splitext(abs_video_path)[0]}.{lang}.srt"
-            with open(srt_path, 'wb') as f: f.write(srt_data.content)
-            try:
-                subprocess.run(["ffs", abs_video_path, "-i", srt_path, "-o", srt_path], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                msg = "✅ Perfect synchroon!"
-            except Exception:
-                msg = "⚠️ Originele timing behouden."
+
+            # Converteer naar schone UTF-8 zodat ffsubsync & Plex geen problemen hebben met CP1252/Latin-1
+            raw_bytes = srt_data.content
+            decoded_text = None
+            for enc in ('utf-8-sig', 'utf-8', 'cp1252', 'iso-8859-1'):
+                try:
+                    decoded_text = raw_bytes.decode(enc)
+                    break
+                except UnicodeDecodeError:
+                    continue
+            if decoded_text is not None:
+                with open(srt_path, 'w', encoding='utf-8', newline='\n') as f:
+                    f.write(decoded_text)
+            else:
+                with open(srt_path, 'wb') as f:
+                    f.write(raw_bytes)
+
+            # Synchroniseer via tijdelijk bestand met framerate-schaal (--gss) en 180s marge op echt audiospoor
+            tmp_srt = f"{srt_path}.sync.tmp.srt"
+            synced = False
+            sync_info = ""
+            last_err = ""
+
+            for vad_engine in ("webrtc", "auditok"):
+                try:
+                    cmd = [
+                        "ffs", abs_video_path,
+                        "-i", srt_path,
+                        "-o", tmp_srt,
+                        "--vad", vad_engine,
+                        "--gss",
+                        "--max-offset-seconds", "180"
+                    ]
+                    res = subprocess.run(
+                        cmd,
+                        check=True,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=300
+                    )
+                    if os.path.exists(tmp_srt) and os.path.getsize(tmp_srt) > 50:
+                        os.replace(tmp_srt, srt_path)
+                        output_all = f"{res.stdout}\n{res.stderr}"
+                        m_off = re.search(r'offset seconds:\s*([-+]?\d+(?:\.\d+)?)', output_all, re.I)
+                        m_scale = re.search(r'framerate scale factor:\s*(\d+(?:\.\d+)?)', output_all, re.I)
+                        details = []
+                        if m_off: details.append(f"offset: {float(m_off.group(1)):+.2f}s")
+                        if m_scale and abs(float(m_scale.group(1)) - 1.0) > 0.001:
+                            details.append(f"fps-schaal: {float(m_scale.group(1)):.4f}")
+                        sync_info = f" ({', '.join(details)})" if details else ""
+                        synced = True
+                        break
+                except subprocess.TimeoutExpired:
+                    last_err = f"Timeout bij sync ({vad_engine})"
+                except subprocess.CalledProcessError as ce:
+                    err_lines = [l.strip() for l in (ce.stderr or ce.stdout or "").splitlines() if l.strip()]
+                    last_err = err_lines[-1] if err_lines else str(ce)
+                except Exception as ex:
+                    last_err = str(ex)
+                finally:
+                    if os.path.exists(tmp_srt):
+                        try: os.remove(tmp_srt)
+                        except Exception: pass
+
+            if synced:
+                msg = f"✅ Perfect synchroon!{sync_info}"
+            else:
+                print(f"[SYNC FOUT] {os.path.basename(abs_video_path)}: {last_err}", flush=True)
+                msg = f"⚠️ Originele timing behouden (sync fout: {last_err[:80]})"
             
             return True, False, srt_path, msg
     except Exception as e:
@@ -511,7 +635,6 @@ def background_batch_processor(paths, lang):
             if os.path.basename(full_path).lower() == 'featurettes': continue 
             
             for root, dirs, files in os.walk(full_path):
-                # Sorteer submappen (bijv. Season 1, Season 2, ..., Season 10) op natuurlijke volgorde
                 dirs[:] = sorted([d for d in dirs if d.lower() != 'featurettes'], key=natural_sort_key)
                 
                 for file in sorted(files, key=natural_sort_key):
@@ -520,7 +643,6 @@ def background_batch_processor(paths, lang):
                             fp = os.path.join(root, file)
                             found_files.append({"name": file, "path": os.path.relpath(fp, MEDIA_DIR)})
     
-    # Sorteer alle gevonden video's strikt op Serie -> Seizoen -> Aflevering
     found_files.sort(key=lambda item: get_file_sort_key(item['path']))
 
     log_msg(f"✅ Gevonden: {len(found_files)} video's (netjes gesorteerd op seizoen & aflevering).", "success")
@@ -590,6 +712,7 @@ def background_batch_processor(paths, lang):
             rate_limited_dl = False
             for sub in subs[:5]:
                 file_id = sub['attributes']['files'][0]['file_id']
+                rel_name = sub['attributes'].get('release', 'Onbekende release')
                 dl_success, dl_limit, path, msg = internal_download(file_id, fullpath, lang)
                 
                 if dl_limit:
@@ -597,7 +720,8 @@ def background_batch_processor(paths, lang):
                     break
                     
                 if dl_success:
-                    log_msg(f"✅ Download succes ({se_label.strip() or filename})! {msg}", "success")
+                    log_type = "success" if msg.startswith("✅") else "warn"
+                    log_msg(f"📥 {se_label}{rel_name} → {msg}", log_type)
                     success_list.append(filename)
                     check_milestone()
                     downloaded = True
@@ -643,10 +767,18 @@ def index(): return render_template('index.html')
 
 @app.route('/api/languages')
 def get_languages():
+    headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+    if API_KEY:
+        headers["Api-Key"] = API_KEY
     try:
-        r = requests.get(f"{API_BASE}/infos/languages", headers={"User-Agent": USER_AGENT, "Accept": "application/json"}, timeout=10)
-        return jsonify(r.json())
-    except: return jsonify({"data": []})
+        r = requests.get(f"{API_BASE}/infos/languages", headers=headers, timeout=5)
+        if r.status_code == 200:
+            json_data = r.json()
+            if isinstance(json_data.get("data"), list) and len(json_data["data"]) > 0:
+                return jsonify(json_data)
+    except Exception:
+        pass
+    return jsonify({"data": DEFAULT_LANGUAGES})
 
 @app.route('/api/browse')
 def browse():
