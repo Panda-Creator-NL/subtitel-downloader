@@ -1,13 +1,13 @@
 <?xml version="1.0"?>
 <Container version="2">
   <Name>Subtitel-Downloader</Name>
-  <Repository>pandaboynl/subtitel-downloader:latest</Repository>
-  <Registry>https://hub.docker.com/r/pandaboynl/subtitel-downloader</Registry>
+  <Repository>pandacreatornl/subtitel-downloader:latest</Repository>
+  <Registry>https://hub.docker.com/r/PandaCreatorNL/subtitel-downloader</Registry>
   <Network>bridge</Network>
   <Shell>sh</Shell>
   <Privileged>false</Privileged>
   <Support>https://panda-creator-support-page.duckdns.org</Support>
-  <Project>https://github.com/PandaBoyNL/subtitel-downloader</Project>
+  <Project>https://github.com/PandaCreatorNL/subtitel-downloader</Project>
   <Overview>Automatische webapp voor het zoeken, downloaden en synchroniseren van ondertitels via OpenSubtitles en ffsubsync. Ondersteunt losse downloads, achtergrond-batches op seizoen- en afleveringsvolgorde en Discord-notificaties.</Overview>
   <Category>MediaApp:Video</Category>
   <WebUI>http://[IP]:[PORT:5000]</WebUI>
