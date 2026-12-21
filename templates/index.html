@@ -25,10 +25,15 @@
         .search-info { color: #99aab5; font-size: 0.9em; margin-bottom: 15px; border-bottom: 1px solid #444; padding-bottom: 10px;}
         .error-msg { color: #e74c3c; font-weight: bold; }
         .success-msg { color: #2ecc71; font-weight: bold; }
+        .warn-msg { color: #f1c40f; font-weight: bold; }
         .loading-msg { color: #f1c40f; font-weight: bold; }
         .batch-panel { background: #2f3136; padding: 20px; margin-top: 20px; border-radius: 8px; border: 1px solid #444; display: flex; gap: 10px; align-items: center; flex-wrap: wrap;}
         .log-box { background: #1e2124; padding: 15px; margin-top: 20px; height: 350px; overflow-y: auto; font-family: 'Consolas', monospace; font-size: 0.95em; border-radius: 8px; border: 2px solid #7289da;}
         .status-bar { display: flex; justify-content: space-between; align-items: center; background: #2f3136; padding: 15px; border-radius: 8px; border: 1px solid #444; margin-bottom: 20px; flex-wrap: wrap; gap: 15px; }
+        .sync-banner { margin-top: 12px; padding: 12px 15px; border-radius: 8px; background: #2f3136; border-left: 4px solid #3498db; display: none; }
+        .sync-banner-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+        .resync-btn { background: #e67e22; padding: 9px 14px; margin-right: 0; }
+        .resync-btn:hover { background: #cf6d17; }
     </style>
 </head>
 <body>
@@ -55,10 +60,13 @@
         <div class="batch-panel">
             <button id="btn-sel-all" onclick="selectAll()">☑️ Alles Selecteren</button>
             <button id="btn-desel" onclick="deselectAll()" style="background: #95a5a6;">🔲 Selectie Wissen</button>
+            <button id="btn-check-sync" onclick="checkSync()" style="background: #1abc9c;">🔍 Check Sync</button>
+            <button id="btn-scan-sync" onclick="scanSelectedSync()" style="background: #3498db;">📡 Scan Map Sync</button>
             <button id="btn-start" onclick="startBatch()" style="background: #e67e22; flex-grow: 1;">🚀 Start Achtergrond Batch</button>
             <button id="btn-stop" onclick="stopBatch()" style="background: #e74c3c; display: none; font-weight: bold; flex-grow: 1;">🛑 Stop Batch</button>
         </div>
 
+        <div id="sync-status" class="sync-banner"></div>
         <div id="results" style="margin-top: 20px;"></div>
         
         <div style="display: flex; gap: 20px; flex-wrap: wrap; margin-top: 20px; align-items: flex-start;">
@@ -86,6 +94,19 @@
                 .replace(/>/g, '&gt;')
                 .replace(/"/g, '&quot;')
                 .replace(/'/g, '&#39;');
+        }
+
+        function setSyncBanner(message, type = 'info', actionHtml = '') {
+            const banner = document.getElementById('sync-status');
+            const colors = {
+                info: '#3498db',
+                success: '#2ecc71',
+                warn: '#f1c40f',
+                error: '#e74c3c'
+            };
+            banner.style.display = 'block';
+            banner.style.borderLeftColor = colors[type] || '#3498db';
+            banner.innerHTML = `<div class="sync-banner-row"><div>${message}</div>${actionHtml ? `<div>${actionHtml}</div>` : ''}</div>`;
         }
 
         async function loadLanguages() {
@@ -179,6 +200,12 @@
         
         function selectAll() { document.querySelectorAll('.file-checkbox').forEach(cb => cb.checked = true); }
         function deselectAll() { document.querySelectorAll('.file-checkbox').forEach(cb => cb.checked = false); }
+
+        function getTargetVideoPath() {
+            if (currentVideoPath) return currentVideoPath;
+            const checked = document.querySelector('.file-checkbox:checked');
+            return checked ? checked.value : "";
+        }
         
         function startLogPolling() {
             if (logInterval) clearInterval(logInterval);
@@ -235,6 +262,40 @@
                 }
             } catch (e) {}
         }
+
+        async function scanSelectedSync() {
+            const checkboxes = document.querySelectorAll('.file-checkbox:checked');
+            if (checkboxes.length === 0) {
+                alert("⚠️ Selecteer eerst een map of bestanden om op sync te scannen!");
+                return;
+            }
+
+            const lang = document.getElementById('langSelect').value;
+            const paths = Array.from(checkboxes).map(cb => cb.value);
+
+            try {
+                const res = await fetch('/api/batch_scan_sync', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ paths, language: lang })
+                });
+                const data = await res.json();
+
+                if (data.success) {
+                    setSyncBanner("📡 Sync-scan gestart voor de geselecteerde map/bestanden (geen downloads).", "info");
+                    document.getElementById('results').innerHTML = `<div class="result-item" style="border-left: 4px solid #3498db;">
+                        <h3 style="margin-top:0; color:#3498db;">📡 Sync-scan loopt op de achtergrond</h3>
+                        <p style="color:#99aab5; margin-bottom:0;">Alleen bestaande externe SRT-bestanden worden gecontroleerd op offset, FPS-schaal en eind-drift.</p>
+                    </div>`;
+                    startLogPolling();
+                    deselectAll();
+                } else {
+                    alert("Fout bij starten van sync-scan: " + (data.error || "Onbekende fout"));
+                }
+            } catch (e) {
+                alert("Systeemfout bij sync-scan: " + (e.message || e));
+            }
+        }
         
         async function startBatch() {
             const checkboxes = document.querySelectorAll('.file-checkbox:checked');
@@ -271,6 +332,97 @@
                 await fetch('/api/batch_stop', { method: 'POST' });
             } catch (e) { alert("Fout bij stoppen: " + e); }
         }
+
+        function renderSyncResult(data, prefixHtml = '') {
+            const hasEndDrift = typeof data.end_drift === 'number';
+            const endDriftTooHigh = hasEndDrift && Math.abs(data.end_drift) > 2.5;
+            const endDriftText = hasEndDrift ? `${data.end_drift >= 0 ? '+' : ''}${data.end_drift.toFixed(2)}s` : 'n.v.t.';
+            const endDriftColor = !hasEndDrift ? '#99aab5' : (endDriftTooHigh ? '#e74c3c' : '#2ecc71');
+
+            const offsetText = (typeof data.offset === 'number') ? `${data.offset >= 0 ? '+' : ''}${data.offset.toFixed(2)}s` : 'n.v.t.';
+            const scaleText = (typeof data.scale === 'number') ? data.scale.toFixed(4) : 'n.v.t.';
+            const isHealthy = Boolean(data.in_sync && !endDriftTooHigh);
+            const statusText = isHealthy
+                ? `<span class="success-msg">✅ Synchroon</span>`
+                : `<span class="warn-msg">⚠️ Niet synchroon</span>`;
+
+            const actionHtml = data.found && !isHealthy
+                ? `<button class="resync-btn" onclick="resyncSubtitle(currentVideoPath)">🔄 Opnieuw synchroniseren</button>`
+                : '';
+
+            setSyncBanner(
+                `${prefixHtml}${statusText} — Offset: <strong>${escapeHtml(offsetText)}</strong> | FPS-schaal: <strong>${escapeHtml(scaleText)}</strong> | Eind-drift: <strong style="color:${endDriftColor};">${escapeHtml(endDriftText)}</strong><br>` +
+                `<small style="color:#99aab5;">${escapeHtml(data.reason || '')} (${escapeHtml(data.srt_path || '')})</small>`,
+                isHealthy ? "success" : "warn",
+                actionHtml
+            );
+        }
+
+        async function resyncSubtitle(videoPathOverride = "") {
+            const targetPath = videoPathOverride || getTargetVideoPath();
+            if (!targetPath) {
+                setSyncBanner("⚠️ Geen video geselecteerd om opnieuw te synchroniseren.", "warn");
+                return;
+            }
+            currentVideoPath = targetPath;
+            const lang = document.getElementById('langSelect').value;
+            setSyncBanner(`<span class="loading-msg">⏳ SRT opnieuw synchroniseren voor ${escapeHtml(targetPath)}...</span>`, "info");
+
+            try {
+                const res = await fetch('/api/resync', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({video_path: targetPath, language: lang})
+                });
+                const data = await res.json();
+
+                if (res.status === 404 || data.found === false) {
+                    setSyncBanner(`⚠️ Geen externe SRT gevonden voor <strong>${escapeHtml(targetPath)}</strong>.`, "warn");
+                    return;
+                }
+                if (!res.ok || data.success === false) {
+                    setSyncBanner(`❌ Opnieuw synchroniseren mislukt: ${escapeHtml(data.error || data.reason || 'Onbekende fout')}`, "error");
+                    return;
+                }
+
+                renderSyncResult(data, '🔄 <strong>Bijgewerkt:</strong> ');
+            } catch (e) {
+                setSyncBanner(`❌ Opnieuw synchroniseren mislukt: ${escapeHtml(e.message || e)}`, "error");
+            }
+        }
+
+        async function checkSync(videoPathOverride = "") {
+            const targetPath = videoPathOverride || getTargetVideoPath();
+            if (!targetPath) {
+                setSyncBanner("⚠️ Klik eerst op een video of vink een bestand aan om de sync te controleren.", "warn");
+                return;
+            }
+            currentVideoPath = targetPath;
+            const lang = document.getElementById('langSelect').value;
+            setSyncBanner(`<span class="loading-msg">⏳ Sync controleren voor ${escapeHtml(targetPath)}...</span>`, "info");
+
+            try {
+                const res = await fetch('/api/check_sync', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({video_path: targetPath, language: lang})
+                });
+                const data = await res.json();
+
+                if (res.status === 404 || data.found === false) {
+                    setSyncBanner(`⚠️ Geen externe SRT gevonden voor <strong>${escapeHtml(targetPath)}</strong>.`, "warn");
+                    return;
+                }
+                if (!res.ok) {
+                    setSyncBanner(`❌ Sync-check fout: ${escapeHtml(data.error || data.reason || 'Onbekende fout')}`, "error");
+                    return;
+                }
+
+                renderSyncResult(data);
+            } catch (e) {
+                setSyncBanner(`❌ Sync-check mislukt: ${escapeHtml(e.message || e)}`, "error");
+            }
+        }
         
         async function searchSub(filename, fullpath) {
             currentVideoPath = fullpath;
@@ -297,7 +449,8 @@
                         const hashBadge = a.moviehash_match ? ` <span style="color:#2ecc71;">(🎯 Hash-match)</span>` : '';
                         html += `<div class="result-item"><strong>📄 ${escapeHtml(a.release || 'Onbekende release')}</strong>${hashBadge}<br>
                             ⬇️ ${escapeHtml(a.download_count || 0)} | ⭐️ ${escapeHtml(a.ratings || 0)}${fpsInfo}<br>
-                            <button style="margin-top:10px;" onclick="downloadSub(${fileId})">⬇️ Download & Sync</button></div>`;
+                            <button style="margin-top:10px;" onclick="downloadSub(${fileId})">⬇️ Download & Sync</button>
+                            <button style="margin-top:10px; background:#1abc9c;" onclick="checkSync(currentVideoPath)">🔍 Check Sync</button></div>`;
                     });
                 } else {
                     html += `<p class="error-msg">❌ Geen ondertitels gevonden.</p>`;
@@ -322,6 +475,7 @@
                 } else if (data.success) {
                     document.getElementById('results').innerHTML = `<p class="success-msg">${escapeHtml(data.message)}</p>`;
                     loadApiStatus();
+                    checkSync(currentVideoPath);
                 } else {
                     document.getElementById('results').innerHTML = `<p class="error-msg">❌ Fout: ${escapeHtml(data.error)}</p>`;
                 }

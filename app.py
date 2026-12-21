@@ -33,6 +33,11 @@ batch_logs = []
 is_batch_running = False
 stop_batch_flag = False
 tvshow_feature_cache = {}
+sync_check_cache = {}
+
+SYNC_OFFSET_THRESHOLD_SEC = 0.35
+SYNC_SCALE_THRESHOLD = 0.002
+MAX_END_DRIFT_SEC = 2.5
 
 def log_msg(msg, msg_type='info'):
     global batch_logs
@@ -93,6 +98,182 @@ def get_video_fps(video_path):
         pass
     return None
 
+def get_video_duration(video_path):
+    """Leest de totale duur in seconden uit via ffprobe."""
+    try:
+        cmd = [
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", video_path
+        ]
+        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+        val = float(result.stdout.strip())
+        return val if val > 0 else None
+    except Exception:
+        return None
+
+def parse_srt_timestamps(srt_path):
+    """Leest SRT-cues uit en geeft (min_start, max_end, cue_count) terug."""
+    ts_pattern = re.compile(r'(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})')
+    min_start = None
+    max_end = None
+    cue_count = 0
+    try:
+        with open(srt_path, 'r', encoding='utf-8', errors='replace') as f:
+            for line in f:
+                m = ts_pattern.search(line)
+                if m:
+                    cue_count += 1
+                    sh, sm, ss, sms, eh, em, es, ems = map(int, m.groups())
+                    start = sh * 3600 + sm * 60 + ss + sms / 1000.0
+                    end = eh * 3600 + em * 60 + es + ems / 1000.0
+                    if end < start:
+                        return None, None, 0
+                    if min_start is None or start < min_start:
+                        min_start = start
+                    if max_end is None or end > max_end:
+                        max_end = end
+    except Exception:
+        return None, None, 0
+    return min_start, max_end, cue_count
+
+def run_ffsubsync_with_metrics(video_path, input_srt, output_srt):
+    """Voert ffsubsync uit en haalt offset_seconds en framerate_scale op uit de output."""
+    last_err = ""
+    for vad_engine in ("webrtc", "auditok"):
+        tmp_out = f"{output_srt}.probe.tmp.srt"
+        try:
+            cmd = [
+                "ffs", video_path,
+                "-i", input_srt,
+                "-o", tmp_out,
+                "--vad", vad_engine,
+                "--gss",
+                "--max-offset-seconds", "180"
+            ]
+            res = subprocess.run(
+                cmd,
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=300
+            )
+            if not (os.path.exists(tmp_out) and os.path.getsize(tmp_out) > 50):
+                last_err = "Lege sync-uitvoer"
+                continue
+
+            output_all = f"{res.stdout}\n{res.stderr}"
+            m_off = re.search(r'offset seconds:\s*([-+]?\d+(?:\.\d+)?)', output_all, re.I)
+            m_scale = re.search(r'framerate scale factor:\s*(\d+(?:\.\d+)?)', output_all, re.I)
+            offset = float(m_off.group(1)) if m_off else None
+            scale = float(m_scale.group(1)) if m_scale else 1.0
+
+            os.replace(tmp_out, output_srt)
+            return True, offset, scale, ""
+        except subprocess.TimeoutExpired:
+            last_err = f"Timeout bij sync ({vad_engine})"
+        except subprocess.CalledProcessError as ce:
+            err_lines = [l.strip() for l in (ce.stderr or ce.stdout or "").splitlines() if l.strip()]
+            last_err = err_lines[-1] if err_lines else str(ce)
+        except Exception as ex:
+            last_err = str(ex)
+        finally:
+            if os.path.exists(tmp_out):
+                try: os.remove(tmp_out)
+                except Exception: pass
+    return False, None, None, last_err
+
+def verify_full_sync(video_path, srt_path, offset=None, scale=None):
+    """Controleert of een SRT-bestand tot het einde synchroon en binnen de videoduur loopt."""
+    min_start, max_end, cue_count = parse_srt_timestamps(srt_path)
+    if cue_count == 0 or max_end is None or min_start is None:
+        return False, None, "Ongeldige of lege SRT-tijdstempels"
+
+    duration = get_video_duration(video_path)
+    eff_scale = scale if (scale is not None and scale > 0) else 1.0
+    eff_offset = offset if offset is not None else 0.0
+
+    scale_drift_end = abs((eff_scale - 1.0) * max_end)
+    end_drift = round(eff_offset + ((eff_scale - 1.0) * max_end), 2)
+
+    if duration:
+        if max_end > duration + 15:
+            return False, end_drift, f"SRT eindigt na video ({max_end:.0f}s > {duration:.0f}s)"
+        if max_end < duration * 0.55:
+            return False, end_drift, f"SRT stopt te vroeg ({max_end:.0f}s van {duration:.0f}s)"
+
+    if scale_drift_end > MAX_END_DRIFT_SEC:
+        return False, end_drift, f"Eind-drift te groot ({end_drift:+.2f}s)"
+
+    recheck_tmp = f"{srt_path}.endcheck.tmp.srt"
+    ok, rem_offset, rem_scale, _ = run_ffsubsync_with_metrics(video_path, srt_path, recheck_tmp)
+    if os.path.exists(recheck_tmp):
+        try: os.remove(recheck_tmp)
+        except Exception: pass
+
+    if ok and rem_offset is not None:
+        total_end_drift = round(abs(rem_offset) + scale_drift_end, 2)
+        if total_end_drift > MAX_END_DRIFT_SEC:
+            return False, rem_offset, f"Rest-drift aan einde {rem_offset:+.2f}s"
+        return True, rem_offset, f"eind-drift {rem_offset:+.2f}s, schaal {eff_scale:.4f}"
+
+    return True, end_drift, f"eind-drift {end_drift:+.2f}s, schaal {eff_scale:.4f}"
+
+def check_subtitle_sync(video_path, srt_path):
+    """Controleert of een bestaand SRT-bestand al synchroon loopt (inclusief tot het einde)."""
+    if not os.path.exists(video_path) or not os.path.exists(srt_path):
+        return {"in_sync": False, "reason": "Bestand ontbreekt", "offset": None, "scale": None, "end_drift": None}
+
+    v_stat = os.stat(video_path)
+    s_stat = os.stat(srt_path)
+    cache_key = (srt_path, s_stat.st_mtime_ns, s_stat.st_size, v_stat.st_mtime_ns)
+    if cache_key in sync_check_cache:
+        return sync_check_cache[cache_key]
+
+    min_start, max_end, cue_count = parse_srt_timestamps(srt_path)
+    if cue_count == 0 or max_end is None:
+        res = {"in_sync": False, "reason": "Ongeldige SRT-tijdstempels", "offset": None, "scale": None, "end_drift": None}
+        sync_check_cache[cache_key] = res
+        return res
+
+    duration = get_video_duration(video_path)
+    if duration and max_end > duration + 15:
+        res = {"in_sync": False, "reason": f"SRT eindigt na video ({max_end:.0f}s > {duration:.0f}s)", "offset": None, "scale": None, "end_drift": None}
+        sync_check_cache[cache_key] = res
+        return res
+
+    probe_target = f"{srt_path}.check.tmp.srt"
+    ok, offset, scale, err = run_ffsubsync_with_metrics(video_path, srt_path, probe_target)
+    if os.path.exists(probe_target):
+        try: os.remove(probe_target)
+        except Exception: pass
+
+    if not ok or offset is None:
+        res = {"in_sync": False, "reason": f"Sync-check mislukt ({err[:60]})", "offset": offset, "scale": scale, "end_drift": None}
+        sync_check_cache[cache_key] = res
+        return res
+
+    end_ok, end_drift, end_msg = verify_full_sync(video_path, srt_path, offset, scale)
+    scale_ok = abs((scale or 1.0) - 1.0) <= SYNC_SCALE_THRESHOLD
+    offset_ok = abs(offset) <= SYNC_OFFSET_THRESHOLD_SEC
+    in_sync = bool(scale_ok and offset_ok and end_ok)
+    reason = f"offset {offset:+.2f}s, {end_msg}"
+    res = {"in_sync": in_sync, "reason": reason, "offset": offset, "scale": scale, "end_drift": end_drift}
+    sync_check_cache[cache_key] = res
+    return res
+
+def find_external_subtitle(video_path, lang):
+    base_path = os.path.splitext(video_path)[0]
+    possible_srts = [f"{base_path}.{lang}.srt", f"{base_path}.srt"]
+    if lang == 'nl':
+        possible_srts.extend([f"{base_path}.nld.srt", f"{base_path}.dut.srt", f"{base_path}.dutch.srt"])
+    elif lang == 'en':
+        possible_srts.extend([f"{base_path}.eng.srt", f"{base_path}.english.srt"])
+    for srt in possible_srts:
+        if os.path.exists(srt):
+            return srt
+    return None
+
 def clean_query(name):
     if '.' in name and name.rsplit('.', 1)[-1].lower() in ['mkv', 'mp4', 'avi', 'srt']:
         name = name.rsplit('.', 1)[0]
@@ -101,7 +282,6 @@ def clean_query(name):
         name = re.sub(rf'(?i)(?<![a-z0-9]){w}(?![a-z0-9])', ' ', name)
     season, episode, year = "", "", ""
 
-    # Werkt met punten, spaties, streepjes én underscores (bijv. The_100_S01E01)
     match_se = (
         re.search(r'(?i)(?<![a-z0-9])s(\d{1,2})\s*[-._ ]?\s*e(\d{1,3})(?![a-z0-9])', name)
         or re.search(r'(?i)(?<![a-z0-9])(\d{1,2})x(\d{1,3})(?![a-z0-9])', name)
@@ -191,16 +371,10 @@ def get_file_sort_key(rel_path):
     )
 
 def has_existing_subtitle(video_path, lang):
-    base_path = os.path.splitext(video_path)[0]
-    possible_srts = [f"{base_path}.srt", f"{base_path}.{lang}.srt"]
-    if lang == 'nl':
-        possible_srts.extend([f"{base_path}.nld.srt", f"{base_path}.dut.srt", f"{base_path}.dutch.srt"])
-    elif lang == 'en':
-        possible_srts.extend([f"{base_path}.eng.srt", f"{base_path}.english.srt"])
-        
-    for srt in possible_srts:
-        if os.path.exists(srt): return True, "Extern SRT-bestand gevonden"
-            
+    ext_srt = find_external_subtitle(video_path, lang)
+    if ext_srt:
+        return True, "Extern SRT-bestand gevonden", ext_srt
+
     try:
         cmd = ["ffprobe", "-v", "error", "-select_streams", "s", "-show_entries", "stream_tags=language", "-of", "csv=p=0", video_path]
         result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
@@ -210,9 +384,9 @@ def has_existing_subtitle(video_path, lang):
             if lang == 'nl': search_langs.extend(['nld', 'dut', 'dutch'])
             elif lang == 'en': search_langs.extend(['eng', 'english'])
             for l in langs:
-                if l in search_langs: return True, f"Ingebakken '{l.upper()}' track gevonden"
+                if l in search_langs: return True, f"Ingebakken '{l.upper()}' track gevonden", None
     except Exception: pass
-    return False, ""
+    return False, "", None
 
 def send_discord_alert(title, description, color):
     if not DISCORD_WEBHOOK: return
@@ -571,13 +745,11 @@ def internal_search(fullpath, lang):
         subs, search_term_display = [], ""
         is_tv = (season != "" and episode != "")
 
-        # 1. Exacte file-hash match
         if file_hash:
             search_term_display = f"Hash: {file_hash}"
             subs, is_limited = fetch_and_filter({"moviehash": file_hash, "moviehash_match": "only", "languages": lang}, check_strict=False, is_hash_search=True)
             if is_limited: return True, search_term_display, [], "API limiet bereikt"
 
-        # 2. Voor series: eerst exacte serie-ID opzoeken (lost o.a. 'The 100', '24', '1899' op)
         if not subs and is_tv:
             fid, imdb_id, is_limited = resolve_tvshow_feature(title, year)
             if is_limited: return True, f"Serie: '{title}'", [], "API limiet bereikt"
@@ -602,7 +774,6 @@ def internal_search(fullpath, lang):
                 }, check_strict=False)
                 if is_limited: return True, search_term_display, [], "API limiet bereikt"
 
-        # 3. Tekstzoekopdracht (zonder year voor series, mét year voor films)
         if not subs:
             if is_tv:
                 search_term_display = f"Serie: '{title}' | S{int(season):02d}E{int(episode):02d}"
@@ -630,7 +801,7 @@ def internal_search(fullpath, lang):
     except Exception as e:
         return False, "", [], str(e)
 
-def internal_download(file_id, video_path, lang):
+def internal_download(file_id, video_path, lang, require_full_sync=False):
     if not API_KEY: return False, False, "", "Geen API key gevonden."
     payload = {"username": OS_USER, "password": OS_PASS}
     headers = {"Api-Key": API_KEY, "Content-Type": "application/json", "User-Agent": USER_AGENT, "Accept": "application/json"}
@@ -672,64 +843,106 @@ def internal_download(file_id, video_path, lang):
                 with open(srt_path, 'wb') as f:
                     f.write(raw_bytes)
 
-            tmp_srt = f"{srt_path}.sync.tmp.srt"
-            synced = False
-            sync_info = ""
-            last_err = ""
-
-            for vad_engine in ("webrtc", "auditok"):
-                try:
-                    cmd = [
-                        "ffs", abs_video_path,
-                        "-i", srt_path,
-                        "-o", tmp_srt,
-                        "--vad", vad_engine,
-                        "--gss",
-                        "--max-offset-seconds", "180"
-                    ]
-                    res = subprocess.run(
-                        cmd,
-                        check=True,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                        timeout=300
-                    )
-                    if os.path.exists(tmp_srt) and os.path.getsize(tmp_srt) > 50:
-                        os.replace(tmp_srt, srt_path)
-                        output_all = f"{res.stdout}\n{res.stderr}"
-                        m_off = re.search(r'offset seconds:\s*([-+]?\d+(?:\.\d+)?)', output_all, re.I)
-                        m_scale = re.search(r'framerate scale factor:\s*(\d+(?:\.\d+)?)', output_all, re.I)
-                        details = []
-                        if m_off: details.append(f"offset: {float(m_off.group(1)):+.2f}s")
-                        if m_scale and abs(float(m_scale.group(1)) - 1.0) > 0.001:
-                            details.append(f"fps-schaal: {float(m_scale.group(1)):.4f}")
-                        sync_info = f" ({', '.join(details)})" if details else ""
-                        synced = True
-                        break
-                except subprocess.TimeoutExpired:
-                    last_err = f"Timeout bij sync ({vad_engine})"
-                except subprocess.CalledProcessError as ce:
-                    err_lines = [l.strip() for l in (ce.stderr or ce.stdout or "").splitlines() if l.strip()]
-                    last_err = err_lines[-1] if err_lines else str(ce)
-                except Exception as ex:
-                    last_err = str(ex)
-                finally:
-                    if os.path.exists(tmp_srt):
-                        try: os.remove(tmp_srt)
-                        except Exception: pass
-
+            synced, offset, scale, last_err = run_ffsubsync_with_metrics(abs_video_path, srt_path, srt_path)
             if synced:
-                msg = f"✅ Perfect synchroon!{sync_info}"
-            else:
-                print(f"[SYNC FOUT] {os.path.basename(abs_video_path)}: {last_err}", flush=True)
-                msg = f"⚠️ Originele timing behouden (sync fout: {last_err[:80]})"
-            
+                end_ok, end_drift, end_msg = verify_full_sync(abs_video_path, srt_path, offset, scale)
+                details = []
+                if offset is not None: details.append(f"offset: {offset:+.2f}s")
+                if scale is not None and abs(scale - 1.0) > 0.001: details.append(f"schaal: {scale:.4f}")
+                details.append(end_msg)
+                sync_info = f" ({', '.join(details)})"
+                if end_ok:
+                    msg = f"✅ Synchroon tot einde!{sync_info}"
+                    return True, False, srt_path, msg
+                msg = f"⚠️ Niet synchroon tot einde{sync_info}"
+                if require_full_sync:
+                    return False, False, srt_path, msg
+                return True, False, srt_path, msg
+
+            print(f"[SYNC FOUT] {os.path.basename(abs_video_path)}: {last_err}", flush=True)
+            msg = f"⚠️ Sync fout: {last_err[:80]}"
+            if require_full_sync:
+                return False, False, srt_path, msg
             return True, False, srt_path, msg
     except Exception as e:
         return False, False, "", str(e)
         
     return False, False, "", "Onbekende fout tijdens downloaden."
+
+def collect_media_files(paths):
+    found_files = []
+    for p in sorted(paths, key=natural_sort_key):
+        full_path = os.path.abspath(os.path.join(MEDIA_DIR, p))
+        if not full_path.startswith(os.path.abspath(MEDIA_DIR)):
+            continue
+        if os.path.isfile(full_path) and full_path.lower().endswith(('.mkv', '.mp4', '.avi')):
+            fname = os.path.basename(full_path)
+            if not fname.startswith('.') and 'sample' not in fname.lower():
+                found_files.append({"name": fname, "path": os.path.relpath(full_path, MEDIA_DIR)})
+        elif os.path.isdir(full_path):
+            if os.path.basename(full_path).lower() == 'featurettes':
+                continue
+            for root, dirs, files in os.walk(full_path):
+                dirs[:] = sorted([d for d in dirs if d.lower() != 'featurettes'], key=natural_sort_key)
+                for file in sorted(files, key=natural_sort_key):
+                    if file.lower().endswith(('.mkv', '.mp4', '.avi')):
+                        if not file.startswith('.') and 'sample' not in file.lower():
+                            fp = os.path.join(root, file)
+                            found_files.append({"name": file, "path": os.path.relpath(fp, MEDIA_DIR)})
+    found_files.sort(key=lambda item: get_file_sort_key(item['path']))
+    return found_files
+
+def background_sync_scanner(paths, lang):
+    global is_batch_running, stop_batch_flag
+    is_batch_running = True
+    stop_batch_flag = False
+    batch_logs.clear()
+    log_msg("📡 Sync-scan gestart (zonder downloads)... Bestanden verzamelen...", "info")
+
+    found_files = collect_media_files(paths)
+    log_msg(f"📂 {len(found_files)} video's gevonden om te controleren.", "info")
+
+    in_sync_count = 0
+    out_of_sync_count = 0
+    missing_srt_count = 0
+
+    for item in found_files:
+        if stop_batch_flag:
+            log_msg("🛑 Sync-scan handmatig gestopt door gebruiker.", "warn")
+            break
+
+        fullpath = item['path']
+        filename = item['name']
+        abs_video = os.path.abspath(os.path.join(MEDIA_DIR, fullpath))
+        _, _, s_num, e_num = get_best_search_terms(fullpath)
+        se_label = f"[S{int(s_num):02d}E{int(e_num):02d}] " if (s_num != "" and e_num != "") else (f"[S{int(s_num):02d}] " if s_num != "" else "")
+
+        srt_path = find_external_subtitle(abs_video, lang)
+        if not srt_path:
+            missing_srt_count += 1
+            log_msg(f"⬜ Geen SRT: {se_label}{filename}", "warn")
+            continue
+
+        res = check_subtitle_sync(abs_video, srt_path)
+        off_txt = f"{res['offset']:+.2f}s" if isinstance(res.get('offset'), (int, float)) else "n.v.t."
+        scl_txt = f"{res['scale']:.4f}" if isinstance(res.get('scale'), (int, float)) else "n.v.t."
+        drift_txt = f"{res['end_drift']:+.2f}s" if isinstance(res.get('end_drift'), (int, float)) else "n.v.t."
+
+        if res.get("in_sync"):
+            in_sync_count += 1
+            log_msg(f"✅ Synchroon: {se_label}{filename} | offset {off_txt}, schaal {scl_txt}, eind-drift {drift_txt}", "success")
+        else:
+            out_of_sync_count += 1
+            log_msg(f"⚠️ Niet synchroon: {se_label}{filename} | offset {off_txt}, schaal {scl_txt}, eind-drift {drift_txt} ({res.get('reason', '')})", "error")
+
+    if not stop_batch_flag:
+        log_msg(
+            f"🏁 Sync-scan afgerond — ✅ {in_sync_count} synchroon | ⚠️ {out_of_sync_count} niet synchroon | ⬜ {missing_srt_count} geen SRT.",
+            "success"
+        )
+
+    is_batch_running = False
+    stop_batch_flag = False
 
 def background_batch_processor(paths, lang):
     global is_batch_running, stop_batch_flag
@@ -738,27 +951,7 @@ def background_batch_processor(paths, lang):
     batch_logs.clear()
     log_msg("🚀 Achtergrond-Batch is gestart! Bestanden scannen en sorteren...", "info")
     
-    found_files = []
-    for p in sorted(paths, key=natural_sort_key):
-        full_path = os.path.abspath(os.path.join(MEDIA_DIR, p))
-        if not full_path.startswith(os.path.abspath(MEDIA_DIR)): continue
-        if os.path.isfile(full_path) and full_path.lower().endswith(('.mkv', '.mp4', '.avi')):
-            fname = os.path.basename(full_path)
-            if not fname.startswith('.') and 'sample' not in fname.lower():
-                found_files.append({"name": fname, "path": os.path.relpath(full_path, MEDIA_DIR)})
-        elif os.path.isdir(full_path):
-            if os.path.basename(full_path).lower() == 'featurettes': continue 
-            
-            for root, dirs, files in os.walk(full_path):
-                dirs[:] = sorted([d for d in dirs if d.lower() != 'featurettes'], key=natural_sort_key)
-                
-                for file in sorted(files, key=natural_sort_key):
-                    if file.lower().endswith(('.mkv', '.mp4', '.avi')):
-                        if not file.startswith('.') and 'sample' not in file.lower():
-                            fp = os.path.join(root, file)
-                            found_files.append({"name": file, "path": os.path.relpath(fp, MEDIA_DIR)})
-    
-    found_files.sort(key=lambda item: get_file_sort_key(item['path']))
+    found_files = collect_media_files(paths)
 
     log_msg(f"✅ Gevonden: {len(found_files)} video's (netjes gesorteerd op seizoen & aflevering).", "success")
     success_list = []
@@ -785,12 +978,30 @@ def background_batch_processor(paths, lang):
         _, _, s_num, e_num = get_best_search_terms(fullpath)
         se_label = f"[S{int(s_num):02d}E{int(e_num):02d}] " if (s_num != "" and e_num != "") else (f"[S{int(s_num):02d}] " if s_num != "" else "")
         
-        exists, reason = has_existing_subtitle(abs_path, lang)
+        exists, reason, ext_srt = has_existing_subtitle(abs_path, lang)
         if exists:
-            log_msg(f"⏭️ Overslaan: {se_label}{filename} ({reason})", "info")
-            skipped_list.append(filename)
-            check_milestone()
-            continue
+            if ext_srt:
+                check = check_subtitle_sync(abs_path, ext_srt)
+                if check["in_sync"]:
+                    log_msg(f"⏭️ Overslaan: {se_label}{filename} (Al synchroon tot einde: {check['reason']})", "info")
+                    skipped_list.append(filename)
+                    check_milestone()
+                    continue
+                log_msg(f"🔧 Bestaande SRT niet synchroon ({check['reason']}), opnieuw synchroniseren...", "warn")
+                synced, offset, scale, err = run_ffsubsync_with_metrics(abs_path, ext_srt, ext_srt)
+                if synced:
+                    end_ok, end_drift, end_msg = verify_full_sync(abs_path, ext_srt, offset, scale)
+                    if end_ok:
+                        log_msg(f"✅ Hersteld tot einde: {se_label}{filename} ({end_msg})", "success")
+                        success_list.append(filename)
+                        check_milestone()
+                        continue
+                log_msg(f"⚠️ Sync-herstel onvoldoende, zoek betere kandidaat op OpenSubtitles...", "warn")
+            else:
+                log_msg(f"⏭️ Overslaan: {se_label}{filename} ({reason})", "info")
+                skipped_list.append(filename)
+                check_milestone()
+                continue
             
         log_msg(f"🎬 Starten met: {se_label}{filename}", "info")
         
@@ -820,6 +1031,7 @@ def background_batch_processor(paths, lang):
             continue
             
         downloaded = False
+        fallback_msg = ""
         
         while not downloaded:
             if stop_batch_flag: break
@@ -828,19 +1040,20 @@ def background_batch_processor(paths, lang):
             for sub in subs[:5]:
                 file_id = sub['attributes']['files'][0]['file_id']
                 rel_name = sub['attributes'].get('release', 'Onbekende release')
-                dl_success, dl_limit, path, msg = internal_download(file_id, fullpath, lang)
+                dl_success, dl_limit, path, msg = internal_download(file_id, fullpath, lang, require_full_sync=True)
                 
                 if dl_limit:
                     rate_limited_dl = True
                     break
                     
                 if dl_success:
-                    log_type = "success" if msg.startswith("✅") else "warn"
-                    log_msg(f"📥 {se_label}{rel_name} → {msg}", log_type)
+                    log_msg(f"📥 {se_label}{rel_name} → {msg}", "success")
                     success_list.append(filename)
                     check_milestone()
                     downloaded = True
                     break
+                fallback_msg = msg
+                log_msg(f"↩️ {se_label}{rel_name} afgekeurd ({msg}), probeer volgende kandidaat...", "warn")
             
             if rate_limited_dl:
                 log_msg("⏳ Dagelijkse downloadlimiet bereikt. Batch gepauzeerd... (Druk op Stop om af te breken)", "warn")
@@ -863,8 +1076,12 @@ def background_batch_processor(paths, lang):
                 continue 
                 
             if not downloaded and not rate_limited_dl:
-                log_msg(f"❌ Download mislukt: {se_label}{filename}", "error")
-                failed_list.append(f"{filename} (Mislukt)")
+                if fallback_msg:
+                    log_msg(f"⚠️ Geen kandidaat haalde eind-sync ({fallback_msg}); laatste versie behouden voor {se_label}{filename}", "warn")
+                    success_list.append(filename)
+                else:
+                    log_msg(f"❌ Download mislukt: {se_label}{filename}", "error")
+                    failed_list.append(f"{filename} (Mislukt)")
                 check_milestone()
                 break
             
@@ -915,6 +1132,70 @@ def browse():
                     files_list.append({"name": entry, "is_dir": False, "path": rel_f})
         files_list.sort(key=lambda item: get_file_sort_key(item['path']))
     return jsonify({"current_path": sub_path, "items": dirs_list + files_list})
+
+@app.route('/api/check_sync', methods=['POST'])
+def check_sync():
+    data = request.json or {}
+    video_path = data.get('video_path', '')
+    lang = data.get('language', 'nl')
+    abs_video = os.path.abspath(os.path.join(MEDIA_DIR, video_path))
+    if not abs_video.startswith(os.path.abspath(MEDIA_DIR)):
+        return jsonify({"error": "Toegang geweigerd"}), 403
+    srt_path = find_external_subtitle(abs_video, lang)
+    if not srt_path:
+        return jsonify({"found": False, "in_sync": False, "reason": "Geen externe SRT gevonden"}), 404
+    result = check_subtitle_sync(abs_video, srt_path)
+    result["found"] = True
+    result["srt_path"] = srt_path
+    return jsonify(result)
+
+@app.route('/api/resync', methods=['POST'])
+def resync():
+    data = request.json or {}
+    video_path = data.get('video_path', '')
+    lang = data.get('language', 'nl')
+    abs_video = os.path.abspath(os.path.join(MEDIA_DIR, video_path))
+    if not abs_video.startswith(os.path.abspath(MEDIA_DIR)):
+        return jsonify({"error": "Toegang geweigerd"}), 403
+
+    srt_path = find_external_subtitle(abs_video, lang)
+    if not srt_path:
+        return jsonify({"found": False, "in_sync": False, "error": "Geen externe SRT gevonden"}), 404
+
+    ok, offset, scale, err = run_ffsubsync_with_metrics(abs_video, srt_path, srt_path)
+    if not ok:
+        return jsonify({"found": True, "success": False, "error": err or "Sync mislukt"}), 500
+
+    stale_keys = [k for k in sync_check_cache if k[0] == srt_path]
+    for k in stale_keys:
+        sync_check_cache.pop(k, None)
+
+    result = check_subtitle_sync(abs_video, srt_path)
+    result["found"] = True
+    result["success"] = True
+    result["srt_path"] = srt_path
+    if result.get("offset") is None:
+        result["offset"] = offset
+    if result.get("scale") is None:
+        result["scale"] = scale
+    return jsonify(result)
+
+@app.route('/api/batch_scan_sync', methods=['POST'])
+def batch_scan_sync():
+    global stop_batch_flag
+    data = request.json or {}
+    paths = data.get('paths', [])
+    lang = data.get('language', 'nl')
+    if not paths:
+        return jsonify({"success": False, "error": "Geen mappen of bestanden geselecteerd."}), 400
+    if is_batch_running:
+        return jsonify({"success": False, "error": "Er draait al een batch of scan!"}), 409
+
+    stop_batch_flag = False
+    thread = threading.Thread(target=background_sync_scanner, args=(paths, lang))
+    thread.daemon = True
+    thread.start()
+    return jsonify({"success": True})
 
 @app.route('/api/search', methods=['POST'])
 def search():
